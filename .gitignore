@@ -1,0 +1,40 @@
+# Dependencies
+backend/venv/
+frontend/node_modules/
+
+# Environment & secrets
+.env
+backend/.env
+*.env
+!.env.example
+!backend/.env.example
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.so
+.Python
+*.egg-info/
+.eggs/
+dist/
+build/
+
+# Node / Vite
+frontend/dist/
+*.local
+
+# Database
+*.db
+*.sqlite3
+
+# IDE & OS
+.idea/
+.vscode/
+*.swp
+*.swo
+.DS_Store
+
+# Logs
+*.log
+npm-debug.log*

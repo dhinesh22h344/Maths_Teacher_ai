@@ -1,0 +1,20 @@
+from sqlalchemy import Column, Integer, String, DateTime
+from sqlalchemy.orm import relationship
+from sqlalchemy.sql import func
+from app.database import Base
+
+
+class User(Base):
+    __tablename__ = "users"
+
+    id = Column(Integer, primary_key=True, index=True)
+    email = Column(String(255), unique=True, index=True, nullable=False)
+    hashed_password = Column(String(255), nullable=False)
+    name = Column(String(255), nullable=True)  # Display name (from email or user input)
+    role = Column(String(20), default="student", nullable=False)  # student | parent | teacher
+    created_at = Column(DateTime(timezone=True), server_default=func.now())
+
+    sessions = relationship("ChatSession", back_populates="user")
+    syllabi = relationship("SyllabusDocument", back_populates="user")
+    progress = relationship("UserProgress", back_populates="user", uselist=False)
+    flashcards = relationship("Flashcard", back_populates="user")
