@@ -47,6 +47,56 @@ async def _call_openai(prompt: str, system_prompt: str | None) -> str | None:
         return None
 
 
+async def _call_groq(prompt: str, system_prompt: str | None) -> str | None:
+    """Call Groq API (OpenAI-compatible). Returns None on failure."""
+    if not settings.groq_api_key or not settings.groq_api_key.strip():
+        return None
+    try:
+        import openai
+        client = openai.AsyncOpenAI(
+            api_key=settings.groq_api_key.strip(),
+            base_url="https://api.groq.com/openai/v1",
+        )
+        messages = []
+        if system_prompt:
+            messages.append({"role": "system", "content": system_prompt})
+        messages.append({"role": "user", "content": prompt})
+        resp = await client.chat.completions.create(
+            model=settings.groq_model,
+            messages=messages,
+            max_tokens=2000,
+        )
+        return (resp.choices[0].message.content or "").strip()
+    except Exception:
+        return None
+
+
+async def _stream_groq(prompt: str, system_prompt: str | None):
+    """Stream Groq response. Yields text chunks."""
+    if not settings.groq_api_key or not settings.groq_api_key.strip():
+        return
+    try:
+        import openai
+        client = openai.AsyncOpenAI(
+            api_key=settings.groq_api_key.strip(),
+            base_url="https://api.groq.com/openai/v1",
+        )
+        messages = [{"role": "user", "content": prompt}]
+        if system_prompt:
+            messages.insert(0, {"role": "system", "content": system_prompt})
+        stream = await client.chat.completions.create(
+            model=settings.groq_model,
+            messages=messages,
+            max_tokens=2000,
+            stream=True,
+        )
+        async for chunk in stream:
+            if chunk.choices and chunk.choices[0].delta.content:
+                yield chunk.choices[0].delta.content
+    except Exception:
+        pass
+
+
 async def _call_ollama_inner(prompt: str, system_prompt: str | None) -> str | None:
     """Call Ollama API. Returns None on connection/model/empty/thinking error."""
     try:
@@ -76,8 +126,13 @@ async def _call_ollama_inner(prompt: str, system_prompt: str | None) -> str | No
 
 
 async def call_ollama(prompt: str, system_prompt: str | None = None) -> str:
-    """Call LLM: OpenAI first (if key set), then Ollama. Returns answer or helpful error."""
-    # Try OpenAI first when API key is set (works without local setup)
+    """Call LLM: Groq first, then OpenAI, then Ollama. Returns answer or helpful error."""
+    # Try Groq first (fastest — free tier available at console.groq.com)
+    if settings.groq_api_key and settings.groq_api_key.strip():
+        result = await _call_groq(prompt, system_prompt)
+        if result:
+            return result
+    # Try OpenAI next
     if settings.openai_api_key and settings.openai_api_key.strip():
         result = await _call_openai(prompt, system_prompt)
         if result:
@@ -113,8 +168,16 @@ async def _stream_openai(prompt: str, system_prompt: str | None):
 
 
 async def call_ollama_stream(prompt: str, system_prompt: str | None = None):
-    """Stream LLM response: OpenAI first (if key set), then Ollama. Yields text chunks."""
-    # Try OpenAI first when API key is set
+    """Stream LLM response: Groq first, then OpenAI, then Ollama. Yields text chunks."""
+    # Try Groq first (fastest)
+    if settings.groq_api_key and settings.groq_api_key.strip():
+        full = []
+        async for chunk in _stream_groq(prompt, system_prompt):
+            full.append(chunk)
+            yield chunk
+        if full:
+            return
+    # Try OpenAI next
     if settings.openai_api_key and settings.openai_api_key.strip():
         full = []
         async for chunk in _stream_openai(prompt, system_prompt):

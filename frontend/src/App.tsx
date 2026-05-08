@@ -187,8 +187,20 @@ function ChatScreen({ user }: { user: User }) {
   const [difficulty, setDifficulty] = useState<"easy" | "medium" | "hard">("medium");
   const [explainStyle, setExplainStyle] = useState<"default" | "eli5" | "exam">("default");
   const [topics, setTopics] = useState<string[]>([]);
-  const [listening, setListening] = useState(false);
+
+  type VoicePhase = "idle" | "greeting" | "listening" | "processing" | "speaking" | "encouraging";
+  const [voicePhase, setVoicePhase] = useState<VoicePhase>("greeting");
+  const [agentListening, setAgentListening] = useState(false);
+  const voicePhaseRef = useRef<VoicePhase>("greeting");
   const recognitionRef = useRef<unknown>(null);
+  const micRecRef = useRef<unknown>(null);
+  const sendQuestionRef = useRef<(text: string) => void>(() => {});
+  const speakOnAnswerRef = useRef(false);
+  const [micActive, setMicActive] = useState(false);
+  const micActiveRef = useRef(false);
+  const [micStatus, setMicStatus] = useState("");
+
+  useEffect(() => { voicePhaseRef.current = voicePhase; }, [voicePhase]);
 
   const displayName = user.name || user.email.split("@")[0] || "Student";
   const greeting = getTimeBasedGreeting();
@@ -272,6 +284,18 @@ function ChatScreen({ user }: { user: User }) {
         }
         return prev;
       });
+      if (voicePhaseRef.current === "processing" || speakOnAnswerRef.current) {
+        if (voicePhaseRef.current === "processing") setVoicePhase("speaking");
+        speakOnAnswerRef.current = false;
+        const spk = new SpeechSynthesisUtterance(stripForSpeechVA(res.message.content));
+        spk.lang = "en-IN"; spk.rate = 0.9; spk.pitch = 1.05;
+        spk.onend = () => {
+          // After mic-button answer, return to listening if voice agent is active
+          if (voicePhaseRef.current === "speaking") setVoicePhase("listening");
+        };
+        window.speechSynthesis.cancel();
+        window.speechSynthesis.speak(spk);
+      }
     } catch (err) {
       const errMsg =
         err instanceof Error
@@ -295,27 +319,287 @@ function ChatScreen({ user }: { user: User }) {
     }
   };
 
+  sendQuestionRef.current = sendQuestion;
   const handleSend = () => sendQuestion(input);
 
-  const startVoiceInput = () => {
-    const win = window as unknown as { SpeechRecognition?: new () => unknown; webkitSpeechRecognition?: new () => unknown };
-    const SR = win.SpeechRecognition || win.webkitSpeechRecognition;
-    if (!SR) {
-      alert("Speech recognition is not supported in your browser. Try Chrome.");
+  type SpeechRec = { start(): void; stop(): void; continuous: boolean; interimResults: boolean; lang: string; onstart: () => void; onend: () => void; onerror: (e: { error: string }) => void; onresult: (e: { resultIndex: number; results: SpeechRecognitionResultList }) => void };
+  type SpeechRecognitionResultList = { length: number; [i: number]: { isFinal: boolean; 0: { transcript: string } } };
+
+  const getSR = (): (new () => SpeechRec) | null => {
+    const win = window as unknown as { SpeechRecognition?: new () => SpeechRec; webkitSpeechRecognition?: new () => SpeechRec };
+    return win.SpeechRecognition || win.webkitSpeechRecognition || null;
+  };
+
+
+  const stripForSpeechVA = (text: string): string =>
+    text
+      .replace(/\$\$[\s\S]*?\$\$/g, ", math expression, ")
+      .replace(/\$[^$]+\$/g, "")
+      .replace(/```[\s\S]*?```/g, "")
+      .replace(/`[^`]+`/g, "")
+      .replace(/#{1,6}\s+/g, "")
+      .replace(/\*\*([^*]+)\*\*/g, "$1")
+      .replace(/\*([^*]+)\*/g, "$1")
+      .replace(/\[([^\]]+)\]\([^)]+\)/g, "$1")
+      .replace(/\n{3,}/g, "\n\n")
+      .trim();
+
+  const ENCOURAGE_MSGS = [
+    `Excellent, ${displayName}! You are doing great. Ready for the next question?`,
+    "Perfect! Keep it up. What is your next maths question?",
+    "Well done! You are really getting this. What shall we tackle next?",
+    "Fantastic work! You are on a roll. Ask me anything!",
+    `Great job, ${displayName}! You are a star student. What is next?`,
+  ];
+
+  // Auto-greet on mount → phase effect
+  useEffect(() => {
+    if (voicePhase !== "greeting") return;
+    const advance = () => {
+      if (voicePhaseRef.current === "greeting") setVoicePhase("listening");
+    };
+    const utt = new SpeechSynthesisUtterance(
+      `Welcome ${displayName}! I am your AI Maths Teacher. Shall we start your maths session? Go ahead and ask me your first question.`
+    );
+    utt.lang = "en-IN"; utt.rate = 0.9; utt.pitch = 1.05;
+    utt.onend = advance;
+    utt.onerror = advance;
+    window.speechSynthesis.cancel();
+    window.speechSynthesis.speak(utt);
+    // Fallback: if browser blocks speech (no user gesture), move on after 3s
+    const fallback = setTimeout(advance, 3000);
+    return () => clearTimeout(fallback);
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [voicePhase]);
+
+  // Voice agent listening — uses agentListening (separate from mic button's micActive)
+  useEffect(() => {
+    if (voicePhase !== "listening") return;
+    const SR = getSR();
+    if (!SR) return;
+    let stopped = false;
+    let accumulated = "";
+
+    const startRec = () => {
+      const rec = new SR();
+      rec.continuous = false;
+      rec.interimResults = true;
+      rec.lang = "en-US";
+      rec.onstart = () => setAgentListening(true);
+      rec.onresult = (e) => {
+        let interim = "";
+        let newFinal = "";
+        let hasFinal = false;
+        for (let i = e.resultIndex; i < e.results.length; i++) {
+          const t = e.results[i][0].transcript;
+          if (e.results[i].isFinal) { newFinal += t + " "; hasFinal = true; }
+          else interim += t;
+        }
+        if (newFinal) accumulated += newFinal;
+        if (hasFinal && accumulated.trim()) {
+          stopped = true;
+          setAgentListening(false);
+          const finalText = accumulated.trim();
+          accumulated = "";
+          setVoicePhase("processing");
+          sendQuestionRef.current(finalText);
+          try { rec.stop(); } catch { /* ignore */ }
+        }
+      };
+      rec.onerror = () => { /* let onend handle restart */ };
+      rec.onend = () => {
+        setAgentListening(false);
+        // Auto-restart if still in listening phase
+        if (!stopped && voicePhaseRef.current === "listening") {
+          setTimeout(() => {
+            if (voicePhaseRef.current === "listening") startRec();
+          }, 100);
+        }
+      };
+      try { rec.start(); recognitionRef.current = rec; } catch { /* ignore */ }
+    };
+
+    startRec();
+    return () => {
+      stopped = true;
+      setAgentListening(false);
+      if (recognitionRef.current) {
+        try { (recognitionRef.current as SpeechRec).stop(); } catch { /* ignore */ }
+      }
+    };
+  // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [voicePhase]);
+
+  const handleVoiceComplete = () => {
+    window.speechSynthesis.cancel();
+    setVoicePhase("encouraging");
+    const msg = ENCOURAGE_MSGS[Math.floor(Math.random() * ENCOURAGE_MSGS.length)];
+    const utt = new SpeechSynthesisUtterance(msg);
+    utt.lang = "en-IN"; utt.rate = 0.9;
+    utt.onend = () => setVoicePhase("listening");
+    utt.onerror = () => setVoicePhase("listening");
+    window.speechSynthesis.speak(utt);
+  };
+
+  const stopVoiceSession = () => {
+    window.speechSynthesis?.cancel();
+    setVoicePhase("idle");
+    voicePhaseRef.current = "idle";
+    setMicActive(false);
+    if (recognitionRef.current) {
+      try { (recognitionRef.current as SpeechRec).stop(); } catch { /* ignore */ }
+    }
+  };
+
+  const restartVoiceSession = () => {
+    window.speechSynthesis?.cancel();
+    if (recognitionRef.current) {
+      try { (recognitionRef.current as SpeechRec).stop(); } catch { /* ignore */ }
+    }
+    setMicActive(false);
+    setVoicePhase("greeting");
+  };
+
+  // ChatGPT-style mic with visible diagnostics
+  const startVoiceInput = async () => {
+    // Toggle off if already listening
+    if (micActiveRef.current) {
+      console.log("[MIC] Stopping...");
+      micActiveRef.current = false;
+      setMicActive(false);
+      setMicStatus("Stopped");
+      if (micRecRef.current) {
+        try { (micRecRef.current as SpeechRec).stop(); } catch { /* ignore */ }
+      }
+      setTimeout(() => setMicStatus(""), 2000);
       return;
     }
-    const recognition = new SR() as { start(): void; continuous: boolean; interimResults: boolean; lang: string; onstart: () => void; onend: () => void; onresult: (e: { results: { 0: { 0: { transcript: string } } } }) => void };
-    recognition.continuous = false;
-    recognition.interimResults = false;
-    recognition.lang = "en-IN";
-    recognition.onstart = () => setListening(true);
-    recognition.onend = () => setListening(false);
-    recognition.onresult = (e: { results: { 0: { 0: { transcript: string } } } }) => {
-      const t = e.results[0][0].transcript;
-      setInput((prev) => (prev ? prev + " " + t : t));
+
+    // Check browser support
+    const SR = getSR();
+    if (!SR) {
+      const msg = "Browser does not support Speech Recognition. Use Chrome, Edge, or Safari.";
+      console.error("[MIC]", msg);
+      setMicStatus("❌ " + msg);
+      return;
+    }
+
+    // Check HTTPS / localhost
+    const isSecure = window.isSecureContext;
+    if (!isSecure) {
+      const msg = "Speech requires HTTPS. Open via http://localhost or use HTTPS.";
+      console.error("[MIC]", msg, "URL:", window.location.href);
+      setMicStatus("❌ " + msg);
+      return;
+    }
+
+    // Pre-flight: explicitly request mic permission via getUserMedia
+    setMicStatus("Requesting microphone permission...");
+    try {
+      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      stream.getTracks().forEach((t) => t.stop()); // release immediately
+      console.log("[MIC] Permission granted");
+    } catch (err) {
+      console.error("[MIC] Permission denied:", err);
+      setMicStatus("❌ Microphone permission denied. Allow in browser settings & reload.");
+      return;
+    }
+
+    let accumulated = "";
+
+    const startNew = () => {
+      const rec = new SR();
+      rec.continuous = false;
+      rec.interimResults = true;
+      rec.lang = "en-US";
+      rec.onstart = () => {
+        console.log("[MIC] onstart fired");
+        micActiveRef.current = true;
+        setMicActive(true);
+        setMicStatus("🎤 Listening — speak now");
+      };
+      rec.onresult = (e) => {
+        let interim = "";
+        let newFinal = "";
+        let hasFinal = false;
+        for (let i = e.resultIndex; i < e.results.length; i++) {
+          const t = e.results[i][0].transcript;
+          if (e.results[i].isFinal) { newFinal += t + " "; hasFinal = true; }
+          else interim += t;
+        }
+        if (newFinal) accumulated += newFinal;
+        const display = (accumulated + interim).trim();
+        console.log("[MIC] result:", display, "final:", hasFinal);
+        setInput(display);
+        setMicStatus(`🎤 Heard: "${display.slice(0, 40)}${display.length > 40 ? "..." : ""}"`);
+        // Auto-send when speech ends (final result with content)
+        if (hasFinal && accumulated.trim()) {
+          const finalText = accumulated.trim();
+          console.log("[MIC] Auto-sending:", finalText);
+          micActiveRef.current = false;
+          setMicActive(false);
+          setMicStatus("✓ Sending...");
+          try { rec.stop(); } catch { /* ignore */ }
+          // Small delay so the input visually shows what was captured
+          setTimeout(() => {
+            setInput("");
+            sendQuestionRef.current(finalText);
+            setTimeout(() => setMicStatus(""), 1500);
+          }, 200);
+        }
+      };
+      rec.onerror = (e: { error: string }) => {
+        console.error("[MIC] onerror:", e.error);
+        if (e.error === "not-allowed" || e.error === "service-not-allowed") {
+          setMicStatus("❌ Microphone blocked. Allow in browser settings & reload.");
+          micActiveRef.current = false;
+          setMicActive(false);
+        } else if (e.error === "no-speech") {
+          setMicStatus("⏳ No speech yet — keep speaking...");
+        } else if (e.error === "audio-capture") {
+          setMicStatus("❌ No microphone found.");
+          micActiveRef.current = false;
+          setMicActive(false);
+        } else if (e.error === "network") {
+          setMicStatus("❌ Network error. Check internet connection.");
+          micActiveRef.current = false;
+          setMicActive(false);
+        } else {
+          setMicStatus(`⚠️ Error: ${e.error}`);
+        }
+      };
+      rec.onend = () => {
+        console.log("[MIC] onend, micActiveRef=", micActiveRef.current);
+        if (micActiveRef.current) {
+          // auto-restart for continuous listening
+          setTimeout(() => {
+            if (micActiveRef.current) {
+              try { startNew(); } catch (err) {
+                console.error("[MIC] restart failed:", err);
+                micActiveRef.current = false;
+                setMicActive(false);
+                setMicStatus("");
+              }
+            }
+          }, 100);
+        } else {
+          setMicActive(false);
+          setTimeout(() => setMicStatus(""), 2000);
+        }
+      };
+      try {
+        rec.start();
+        micRecRef.current = rec;
+        console.log("[MIC] rec.start() called");
+      } catch (err) {
+        console.error("[MIC] start() threw:", err);
+        micActiveRef.current = false;
+        setMicActive(false);
+        setMicStatus("❌ Could not start: " + String(err));
+      }
     };
-    recognition.start();
-    recognitionRef.current = recognition;
+
+    startNew();
   };
 
   const handleExportPdf = async (id: number) => {
@@ -345,7 +629,7 @@ function ChatScreen({ user }: { user: User }) {
   };
 
   return (
-    <div className="flex flex-col flex-1">
+    <div className="flex flex-col flex-1 min-h-0 h-full">
       <div className="flex items-center justify-between px-4 py-2 border-b border-slate-700/30">
         <div className="flex items-center gap-4">
           <div className="relative">
@@ -443,6 +727,38 @@ function ChatScreen({ user }: { user: User }) {
         </div>
       </div>
 
+      {/* Voice agent banner */}
+      {voicePhase !== "idle" && (
+        <div className="relative z-10 flex items-center justify-between px-4 py-2 bg-[#00d4aa]/15 border-b border-[#00d4aa]/30">
+          <div className="flex items-center gap-3">
+            <span className={`inline-block w-2.5 h-2.5 rounded-full ${
+              voicePhase === "greeting" || voicePhase === "speaking" || voicePhase === "encouraging"
+                ? "bg-[#00d4aa] animate-ping"
+                : (voicePhase === "listening" && agentListening)
+                  ? "bg-amber-400 animate-pulse"
+                  : "bg-slate-500"
+            }`} />
+            <span className="text-sm text-[#00d4aa] font-semibold">
+              Voice Agent &mdash; {
+                voicePhase === "greeting" ? "Greeting..." :
+                voicePhase === "listening" ? "Listening... speak your question" :
+                voicePhase === "processing" ? "Thinking..." :
+                voicePhase === "speaking" ? "Speaking answer..." :
+                voicePhase === "encouraging" ? "Encouraging..." : "Ready"
+              }
+            </span>
+          </div>
+          <div className="flex items-center gap-3">
+            <button onClick={restartVoiceSession} className="text-xs text-[#00d4aa] hover:text-[#00e6b8] transition-colors font-medium">
+              Restart
+            </button>
+            <button onClick={stopVoiceSession} className="text-xs text-slate-400 hover:text-red-400 transition-colors">
+              Stop
+            </button>
+          </div>
+        </div>
+      )}
+
       {/* Greeting + compact progress */}
       <div className="greeting-3d px-4 py-3 relative z-10 flex flex-wrap items-center justify-between gap-4">
         <div>
@@ -466,7 +782,7 @@ function ChatScreen({ user }: { user: User }) {
       </div>
 
       {/* Messages */}
-      <div className="flex-1 overflow-y-auto p-4 space-y-4 relative z-10">
+      <div className="flex-1 overflow-y-auto p-4 space-y-4 relative z-10 min-h-0">
         {messages.length === 0 && (
           <div className="text-center py-12">
             <p className="text-slate-500 mb-4">No messages yet. Ask a maths question or try one of these:</p>
@@ -503,15 +819,22 @@ function ChatScreen({ user }: { user: User }) {
                 <MarkdownContent content={m.content} />
               )}
             </div>
-            {m.role === "assistant" && (
+            {m.role === "assistant" && m.content && (
               <div className="flex gap-2 mt-2 flex-wrap items-center">
+                {voicePhase === "speaking" && i === messages.length - 1 && (
+                  <button
+                    type="button"
+                    onClick={handleVoiceComplete}
+                    className="px-5 py-2 rounded-xl bg-[#00d4aa] hover:bg-[#00e6b8] text-slate-900 font-bold text-sm transition-colors shadow-lg"
+                  >
+                    Complete
+                  </button>
+                )}
                 <CopyButton text={m.content} label="Copy" />
                 <span className="text-slate-600">|</span>
                 <button
                   type="button"
-                  onClick={() => {
-                    setInput("I have a doubt, can you explain more?");
-                  }}
+                  onClick={() => { setInput("I have a doubt, can you explain more?"); }}
                   className="text-xs text-[#00d4aa] hover:text-[#00e6b8] hover:underline transition-colors font-medium"
                 >
                   Any doubts?
@@ -519,9 +842,7 @@ function ChatScreen({ user }: { user: User }) {
                 <span className="text-slate-600">|</span>
                 <button
                   type="button"
-                  onClick={() => {
-                    setInput("Give me a hint");
-                  }}
+                  onClick={() => { setInput("Give me a hint"); }}
                   className="text-xs text-[#00d4aa] hover:text-[#00e6b8] hover:underline transition-colors font-medium"
                 >
                   Need a hint?
@@ -540,7 +861,7 @@ function ChatScreen({ user }: { user: User }) {
       </div>
 
       {/* Options + Input */}
-      <div className="input-area-3d p-4 relative z-10">
+      <div className="input-area-3d p-4 relative z-10 flex-shrink-0">
         <div className="max-w-3xl mx-auto space-y-3">
           <div className="flex flex-wrap gap-2 items-center text-sm">
             {topics.length > 0 && (
@@ -574,6 +895,11 @@ function ChatScreen({ user }: { user: User }) {
               <option value="exam">Exam style</option>
             </select>
           </div>
+          {micStatus && (
+            <div className="px-3 py-2 rounded-lg bg-slate-800/80 border border-[#00d4aa]/40 text-sm text-[#00d4aa] font-medium">
+              {micStatus}
+            </div>
+          )}
           <div className="flex gap-2">
             <MathInput
               value={input}
@@ -587,11 +913,11 @@ function ChatScreen({ user }: { user: User }) {
             <button
               type="button"
               onClick={startVoiceInput}
-              disabled={loading || listening}
-              className={`btn-secondary-3d px-4 py-3 rounded-xl ${listening ? "animate-pulse" : ""}`}
-              title="Voice input"
+              disabled={loading}
+              className={`btn-secondary-3d px-4 py-3 rounded-xl transition-all ${micActive ? "animate-pulse ring-2 ring-red-500 bg-red-500/20" : ""}`}
+              title={micActive ? "Click to stop recording" : "Click to start recording"}
             >
-              🎤
+              {micActive ? "⏹️" : "🎤"}
             </button>
             <button
               onClick={handleSend}
@@ -657,7 +983,7 @@ function MainApp({ user }: { user: User }) {
   const { theme, setTheme } = useTheme();
 
   return (
-    <div className="bg-3d-page min-h-screen flex flex-col">
+    <div className="bg-3d-page h-screen flex flex-col overflow-hidden">
       <div className="shape-3d shape-3d-1" aria-hidden />
       <div className="shape-3d shape-3d-2" aria-hidden />
       <div className="shape-3d shape-3d-3" aria-hidden />
@@ -699,7 +1025,7 @@ function MainApp({ user }: { user: User }) {
           </button>
         </div>
       </header>
-      <main className="flex-1 relative z-10">
+      <main className="flex-1 relative z-10 flex flex-col overflow-hidden min-h-0">
         {view === "chat" && <ChatScreen user={user} />}
         {view === "dashboard" && <DashboardScreen user={user} />}
         {view === "practice" && <PracticeScreen />}

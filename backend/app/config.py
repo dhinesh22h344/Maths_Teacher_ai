@@ -11,7 +11,9 @@ class Settings(BaseSettings):
     ollama_model: str = "llama3:8b"
     ollama_max_tokens: int = 2048
     ollama_num_ctx: int = 4096
-    openai_api_key: str | None = None  # Optional fallback when Ollama is down
+    openai_api_key: str | None = None
+    groq_api_key: str | None = None
+    groq_model: str = "llama-3.3-70b-versatile"
 
     class Config:
         env_file = ".env"
